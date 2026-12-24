@@ -1,7 +1,7 @@
 id = "yuyuy.spring-api-export"
 name = "Spring Api Export"
 version = "0.2.0"
-description = "Exports Spring Boot controller API docs (Markdown / OpenAPI / .http / TypeScript / cURL) with Javadoc and DTO field comments, and imports endpoints into Apifox."
+description = "导出 Spring Boot 接口文档（Markdown / OpenAPI / .http / TypeScript / cURL）并一键同步到 Apifox，完整保留 Javadoc 与 DTO 注释。/ Export Spring Boot API docs (Markdown, OpenAPI, .http, TypeScript, cURL) with Javadoc & DTO comments and import into Apifox."
 authors = ["yuyuy"]
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
@@ -28,7 +28,7 @@ required = [
 [[contributes.secrets]]
 name = "apifox_token"
 label = "Apifox Access Token"
-description = "Apifox › Account Settings › Open API — create a system access token (sent as a Bearer token)."
+description = "在 Apifox › 个人设置 › 开放 API 中创建访问令牌（以 Bearer Token 发送）。/ Create a token in Apifox › Account Settings › Open API (sent as a Bearer token)."
 
 [[contributes.commands]]
 id = "export-current-apifox"

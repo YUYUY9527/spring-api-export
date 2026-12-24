@@ -305,27 +305,31 @@ impl Main {
     fn configure_apifox(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let project = ctx.project().ok_or("请先打开一个 Spring Boot 项目再运行该命令")?;
         let root = project.root().unwrap_or_default();
-        let key = format!("{APIFOX_PROJECT_KEY_PREFIX}{root}");
-        let current = host::storage::get(&key).ok().flatten().unwrap_or_default();
-        let current = current.trim().to_string();
+        let key = storage_key(APIFOX_PROJECT_KEY_PREFIX, &root);
+        let current = store_get(&key).unwrap_or_default().trim().to_string();
         let prompt = if current.is_empty() {
             "Apifox 项目 ID（数字，可在 Apifox 项目设置中查看；留空跳过）".to_string()
         } else {
             format!("Apifox 项目 ID（当前 {current}；改成新数字即覆盖，清空后确定即删除）")
         };
         let mut notes: Vec<String> = Vec::new();
+        let mut storage_warn: Option<String> = None;
         let default = if current.is_empty() { None } else { Some(current.as_str()) };
         if let Some(raw) = host::input(&prompt, default)? {
             let value = raw.trim();
             if value.is_empty() {
                 if !current.is_empty() {
-                    host::storage::delete(&key)?;
+                    if let Err(e) = store_delete(&key) {
+                        storage_warn.get_or_insert_with(|| e.to_string());
+                    }
                     notes.push(format!("已删除项目 ID（原 {current}），下次导出会重新询问"));
                 }
             } else if !value.chars().all(|c| c.is_ascii_digit()) {
                 return Err("Apifox 项目 ID 必须是数字".into());
             } else if value != current {
-                host::storage::set(&key, value)?;
+                if let Err(e) = store_set(&key, value) {
+                    storage_warn.get_or_insert_with(|| e.to_string());
+                }
                 notes.push(format!("项目 ID 已设为 {value}"));
             }
         }
@@ -358,13 +362,8 @@ impl Main {
         }
 
         // Optional: target Apifox folder id
-        let folder_key = format!("{APIFOX_FOLDER_KEY_PREFIX}{root}");
-        let cur_folder = host::storage::get(&folder_key)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let folder_key = storage_key(APIFOX_FOLDER_KEY_PREFIX, &root);
+        let cur_folder = store_get(&folder_key).unwrap_or_default().trim().to_string();
         let folder_prompt = if cur_folder.is_empty() {
             "Apifox 目标目录 ID（可选数字，留空或 Esc 跳过则按 Controller 自动建根目录）".to_string()
         } else {
@@ -375,23 +374,24 @@ impl Main {
             let value = raw.trim();
             if value.is_empty() {
                 if !cur_folder.is_empty() {
-                    host::storage::delete(&folder_key)?;
+                    if let Err(e) = store_delete(&folder_key) {
+                        storage_warn.get_or_insert_with(|| e.to_string());
+                    }
                     notes.push("已清除目标目录 ID".into());
                 }
             } else if !value.chars().all(|c| c.is_ascii_digit()) {
                 return Err("Apifox 目标目录 ID 必须是数字".into());
             } else if value != cur_folder {
-                host::storage::set(&folder_key, value)?;
+                if let Err(e) = store_set(&folder_key, value) {
+                    storage_warn.get_or_insert_with(|| e.to_string());
+                }
                 notes.push(format!("目标目录 ID 已设为 {value}"));
             }
         }
 
         // Optional: overwrite behavior
-        let ow_key = format!("{APIFOX_OVERWRITE_KEY_PREFIX}{root}");
-        let cur_ow = host::storage::get(&ow_key)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| apifox::OVERWRITE_BEHAVIOUR.to_string());
+        let ow_key = storage_key(APIFOX_OVERWRITE_KEY_PREFIX, &root);
+        let cur_ow = store_get(&ow_key).unwrap_or_else(|| apifox::OVERWRITE_BEHAVIOUR.to_string());
         let ow_items = vec![
             PickItem::new("AUTO_MERGE", "智能合并（AUTO_MERGE）")
                 .description("保留在 Apifox 中的手动修改，仅合并变更（推荐）"),
@@ -408,19 +408,16 @@ impl Main {
         );
         if let Some(chosen) = host::pick(&ow_title, &ow_items)? {
             if chosen != cur_ow {
-                host::storage::set(&ow_key, &chosen)?;
+                if let Err(e) = store_set(&ow_key, &chosen) {
+                    storage_warn.get_or_insert_with(|| e.to_string());
+                }
                 notes.push(format!("覆盖策略已设为 {}", apifox::overwrite_label(&chosen)));
             }
         }
 
         // Optional: context-path override
-        let cp_key = format!("{CONTEXT_PATH_KEY_PREFIX}{root}");
-        let cur_cp = host::storage::get(&cp_key)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let cp_key = storage_key(CONTEXT_PATH_KEY_PREFIX, &root);
+        let cur_cp = store_get(&cp_key).unwrap_or_default().trim().to_string();
         let detected = detect_context_path(&project).unwrap_or_default();
         let cp_prompt = if !cur_cp.is_empty() {
             format!("统一路径前缀 context-path（当前覆盖：{cur_cp}；填 none 禁用，留空恢复自动检测，Esc 跳过）")
@@ -434,11 +431,15 @@ impl Main {
             let value = raw.trim();
             if value.is_empty() {
                 if !cur_cp.is_empty() {
-                    host::storage::delete(&cp_key)?;
+                    if let Err(e) = store_delete(&cp_key) {
+                        storage_warn.get_or_insert_with(|| e.to_string());
+                    }
                     notes.push("路径前缀已恢复自动检测".into());
                 }
             } else if value != cur_cp {
-                host::storage::set(&cp_key, value)?;
+                if let Err(e) = store_set(&cp_key, value) {
+                    storage_warn.get_or_insert_with(|| e.to_string());
+                }
                 if value.eq_ignore_ascii_case("none") || value == "-" {
                     notes.push("已禁用 context-path 自动前缀".into());
                 } else {
@@ -447,12 +448,17 @@ impl Main {
             }
         }
 
-        let message = if notes.is_empty() {
+        let mut message = if notes.is_empty() {
             "Apifox 设置未改动".to_string()
         } else {
             notes.join("；")
         };
-        host::notify(NotificationLevel::Info, TITLE, &message);
+        if let Some(warn) = storage_warn {
+            message.push_str(&format!("（注意：无法持久化到磁盘：{warn}，本次会话内已暂存）"));
+            host::notify(NotificationLevel::Warning, TITLE, &message);
+        } else {
+            host::notify(NotificationLevel::Info, TITLE, &message);
+        }
         Ok(Some(message))
     }
 }
@@ -535,11 +541,9 @@ fn pick_single_endpoint(endpoints: &[model::Endpoint]) -> Result<Option<model::E
 
 fn load_apifox_options(project: &Project) -> apifox::ImportOptions {
     let root = project.root().unwrap_or_default();
-    let ow_key = format!("{APIFOX_OVERWRITE_KEY_PREFIX}{root}");
-    let folder_key = format!("{APIFOX_FOLDER_KEY_PREFIX}{root}");
-    let overwrite_behavior = host::storage::get(&ow_key)
-        .ok()
-        .flatten()
+    let ow_key = storage_key(APIFOX_OVERWRITE_KEY_PREFIX, &root);
+    let folder_key = storage_key(APIFOX_FOLDER_KEY_PREFIX, &root);
+    let overwrite_behavior = store_get(&ow_key)
         .map(|s| s.trim().to_string())
         .filter(|s| {
             matches!(
@@ -548,10 +552,7 @@ fn load_apifox_options(project: &Project) -> apifox::ImportOptions {
             )
         })
         .unwrap_or_else(|| apifox::OVERWRITE_BEHAVIOUR.to_string());
-    let target_folder_id = host::storage::get(&folder_key)
-        .ok()
-        .flatten()
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let target_folder_id = store_get(&folder_key).and_then(|s| s.trim().parse::<u64>().ok());
     apifox::ImportOptions {
         overwrite_behavior,
         target_folder_id,
@@ -590,8 +591,8 @@ fn publish_to_apifox(
 /// `server.servlet.context-path` from `application.yml` / `application.properties`.
 fn apply_project_context_path(project: &Project, endpoints: &mut [model::Endpoint]) {
     let root = project.root().unwrap_or_default();
-    let cp_key = format!("{CONTEXT_PATH_KEY_PREFIX}{root}");
-    let prefix = match host::storage::get(&cp_key).ok().flatten() {
+    let cp_key = storage_key(CONTEXT_PATH_KEY_PREFIX, &root);
+    let prefix = match store_get(&cp_key) {
         Some(raw) => {
             let v = raw.trim();
             if v.eq_ignore_ascii_case("none") || v == "-" {
@@ -769,12 +770,68 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
+std::thread_local! {
+    /// Session-scoped fallback cache used only when the host's persistent storage
+    /// returns an error (for example Windows UAC ACL errors on `plugins/.data/<id>`).
+    static SESSION_STORAGE_FALLBACK: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Builds a storage key within OpenIDEA's 256-byte key limit.
+/// Keeps the legacy `{prefix}{root}` format whenever it fits so existing saved
+/// settings remain readable, and hashes overly long project roots.
+fn storage_key(prefix: &str, root: &str) -> String {
+    const SAFE_MAX_BYTES: usize = 240;
+    if prefix.len() + root.len() <= SAFE_MAX_BYTES {
+        return format!("{prefix}{root}");
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in root.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{prefix}h:{hash:016x}")
+}
+
+fn store_get(key: &str) -> Option<String> {
+    match host::storage::get(key) {
+        Ok(Some(v)) => {
+            SESSION_STORAGE_FALLBACK.with(|c| c.borrow_mut().remove(key));
+            Some(v)
+        }
+        Ok(None) => None,
+        Err(_) => SESSION_STORAGE_FALLBACK.with(|c| c.borrow().get(key).cloned()),
+    }
+}
+
+fn store_set(key: &str, value: &str) -> Result<(), Error> {
+    match host::storage::set(key, value) {
+        Ok(()) => {
+            SESSION_STORAGE_FALLBACK.with(|c| c.borrow_mut().remove(key));
+            Ok(())
+        }
+        Err(e) => {
+            SESSION_STORAGE_FALLBACK.with(|c| {
+                c.borrow_mut().insert(key.to_string(), value.to_string());
+            });
+            Err(e)
+        }
+    }
+}
+
+fn store_delete(key: &str) -> Result<(), Error> {
+    SESSION_STORAGE_FALLBACK.with(|c| c.borrow_mut().remove(key));
+    host::storage::delete(key)
+}
+
 /// Reads the per-project Apifox project id from storage, asking once and
 /// validating it as a number. `None` means the user dismissed the prompt.
+/// If persistent storage fails (e.g. host storage permission error), warns the
+/// user, caches the id for the current session, and still proceeds with export.
 fn resolve_project_id(project: &Project) -> Result<Option<String>, Error> {
     let root = project.root().unwrap_or_default();
-    let key = format!("{APIFOX_PROJECT_KEY_PREFIX}{root}");
-    if let Ok(Some(saved)) = host::storage::get(&key) {
+    let key = storage_key(APIFOX_PROJECT_KEY_PREFIX, &root);
+    if let Some(saved) = store_get(&key) {
         let saved = saved.trim().to_string();
         if !saved.is_empty() {
             return Ok(Some(saved));
@@ -790,7 +847,13 @@ fn resolve_project_id(project: &Project) -> Result<Option<String>, Error> {
     if !answer.chars().all(|c| c.is_ascii_digit()) {
         return Err("Apifox 项目 ID 必须是数字".into());
     }
-    host::storage::set(&key, &answer)?;
+    if let Err(e) = store_set(&key, &answer) {
+        host::notify(
+            NotificationLevel::Warning,
+            TITLE,
+            &format!("无法持久化保存 Apifox 项目 ID（{e}），本次会话已暂存并将继续导出"),
+        );
+    }
     Ok(Some(answer))
 }
 
@@ -2265,6 +2328,20 @@ public class CreateOrderDto {
         let md = written(MARKDOWN_PATH);
         assert!(md.contains("## 目录"), "TOC should appear for multi-endpoint doc:\n{md}");
         assert!(md.contains("**响应示例**"), "response JSON example should appear:\n{md}");
+    }
+
+    #[test]
+    fn storage_key_preserves_short_paths_and_hashes_overlong_paths() {
+        assert_eq!(
+            storage_key(APIFOX_PROJECT_KEY_PREFIX, "/project"),
+            "apifox.project_id:/project"
+        );
+        let long_root = format!("/workspace/{}", "中文项目目录/".repeat(25));
+        assert!(long_root.len() > 256);
+        let hashed = storage_key(APIFOX_PROJECT_KEY_PREFIX, &long_root);
+        assert!(hashed.len() <= 256, "key too long: {}", hashed.len());
+        assert!(hashed.starts_with("apifox.project_id:h:"), "{hashed}");
+        assert_eq!(hashed, storage_key(APIFOX_PROJECT_KEY_PREFIX, &long_root));
     }
 
     /// Reads a file the plugin wrote through the public project API.
