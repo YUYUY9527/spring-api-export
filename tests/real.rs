@@ -3,7 +3,9 @@
 use openidea_plugin_yuyuy_spring_api_export::java::JavaFile;
 use openidea_plugin_yuyuy_spring_api_export::markdown::DtoResolver;
 use openidea_plugin_yuyuy_spring_api_export::openapi::OpenApiWriter;
-use openidea_plugin_yuyuy_spring_api_export::spring::{expand_object_params, is_controller, parse_endpoints};
+use openidea_plugin_yuyuy_spring_api_export::spring::{
+    expand_object_params_with_resolver, is_controller, parse_controller_endpoints,
+};
 
 #[test]
 fn dump_real_files() {
@@ -11,23 +13,25 @@ fn dump_real_files() {
         eprintln!("REAL_FILES not set, skipping");
         return;
     };
-    let mut endpoints = Vec::new();
+    let mut controllers = Vec::new();
     let mut resolver = DtoResolver::new();
     for path in list.split(';').filter(|s| !s.trim().is_empty()) {
         let src = std::fs::read_to_string(path).expect("read file");
         let f = JavaFile::parse(&src);
         println!("\n===== {} classes={}", path, f.classes.len());
-        for c in &f.classes {
-            println!("class {} kind={} ctrl={} fields={} methods={}", c.name, c.kind, is_controller(c), c.fields.len(), c.methods.len());
-            if is_controller(c) {
-                for m in &c.methods {
-                    endpoints.extend(parse_endpoints(c, m));
-                }
+        for c in f.classes {
+            println!("class {} kind={} ctrl={} fields={} methods={}", c.name, c.kind, is_controller(&c), c.fields.len(), c.methods.len());
+            if is_controller(&c) {
+                controllers.push(c.clone());
             }
-            resolver.add_class(c.clone());
+            resolver.add_class(c);
         }
     }
-    expand_object_params(&mut endpoints, &resolver.lookup);
+    let mut endpoints = Vec::new();
+    for c in &controllers {
+        endpoints.extend(parse_controller_endpoints(c, &resolver));
+    }
+    expand_object_params_with_resolver(&mut endpoints, &resolver);
     let refs = resolver.resolve(&endpoints);
     for e in &endpoints {
         println!(

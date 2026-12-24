@@ -46,24 +46,46 @@ pub struct MethodRaw {
     pub params_text: String,
     pub anns: Vec<Ann>,
     pub javadoc: Option<Javadoc>,
+    /// 0-based inclusive line range covering Javadoc, annotations, signature and body.
+    #[allow(dead_code)]
+    pub start_line: u32,
+    #[allow(dead_code)]
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct JavaClass {
     pub name: String,
-    /// "class" | "interface" | "enum" | "record" (diagnostics; not yet used by exporters)
-    #[allow(dead_code)]
+    pub package: String,
+    pub imports: Vec<String>,
+    /// "class" | "interface" | "enum" | "record"
     pub kind: String,
+    /// Generic type parameter names, e.g. `["T"]` for `class PageResult<T>`.
+    pub type_params: Vec<String>,
+    /// Superclass type expression, e.g. `Some("BaseEntity<Long>")`.
+    pub superclass: Option<String>,
+    /// Implemented (or extended, for interfaces) interface type expressions.
+    pub interfaces: Vec<String>,
+    /// For `enum`: `(CONSTANT_NAME, description)` pairs.
+    pub enum_values: Vec<(String, String)>,
     pub anns: Vec<Ann>,
     pub javadoc: Option<Javadoc>,
     pub fields: Vec<FieldRaw>,
     pub methods: Vec<MethodRaw>,
+    #[allow(dead_code)]
+    pub start_line: u32,
+    #[allow(dead_code)]
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct JavaFile {
+    pub package: String,
+    pub imports: Vec<String>,
     pub code: Vec<char>,         // comments blanked
     pub scan: Vec<char>,         // comments + string contents blanked
+    /// Char offset -> 0-based line number.
+    pub line_of: Vec<u32>,
     pub comments: Vec<Comment>,
     pub classes: Vec<JavaClass>, // top-level and nested classes
 }
@@ -73,16 +95,24 @@ impl JavaFile {
         let chars: Vec<char> = src.chars().collect();
         let mut f = JavaFile::default();
 
-        // char idx -> byte offset, for slicing the original text
+        // char idx -> byte offset & 0-based line number
         let mut byte_of: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+        let mut line_of: Vec<u32> = Vec::with_capacity(chars.len() + 1);
         {
             let mut b = 0usize;
+            let mut line = 0u32;
             for c in &chars {
                 byte_of.push(b);
+                line_of.push(line);
                 b += c.len_utf8();
+                if *c == '\n' {
+                    line += 1;
+                }
             }
             byte_of.push(b);
+            line_of.push(line);
         }
+        f.line_of = line_of;
 
         // ---- pass 1: comment/string scan, build `code` ----
         let mut code: Vec<char> = Vec::with_capacity(chars.len());
@@ -211,27 +241,48 @@ impl JavaFile {
 
         f.code = code;
         f.scan = scan;
+        f.parse_header();
         f.parse_classes();
         f
     }
 
-    fn parse_classes(&mut self) {
-        let s = self.scan.clone();
+    /// Parses top-level `package ...;` and `import ...;` declarations.
+    fn parse_header(&mut self) {
+        let s = &self.scan;
         let n = s.len();
         let mut i = 0usize;
+        let mut paren = 0i32;
         while i < n {
-            if starts_word(&s, i, "class")
-                || starts_word(&s, i, "interface")
-                || starts_word(&s, i, "enum")
-                || starts_word(&s, i, "record")
-            {
-                // must follow whitespace / block boundary — excludes `Foo.class`
-                let ok_left = i == 0
-                    || s[i - 1].is_whitespace()
-                    || matches!(s[i - 1], '{' | '}' | ';' | ')' | ',');
-                if ok_left {
-                    if let Some(end) = self.parse_one_class(i, &s) {
-                        i = end;
+            match s[i] {
+                '(' => { paren += 1; i += 1; continue; }
+                ')' => { paren = (paren - 1).max(0); i += 1; continue; }
+                '{' if paren == 0 => break,
+                _ => {}
+            }
+            if paren == 0 && (i == 0 || s[i - 1].is_whitespace() || s[i - 1] == ';') {
+                if starts_word(s, i, "package") {
+                    if let Some(semi) = find_char(s, i + 7, ';') {
+                        let pkg: String = s[i + 7..semi]
+                            .iter()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        if !pkg.is_empty() {
+                            self.package = pkg;
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                } else if starts_word(s, i, "import") {
+                    if let Some(semi) = find_char(s, i + 6, ';') {
+                        let raw: String = s[i + 6..semi].iter().collect();
+                        let trimmed = raw.trim();
+                        if !trimmed.starts_with("static ") && !trimmed.starts_with("static\t") {
+                            let imp: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+                            if !imp.is_empty() {
+                                self.imports.push(imp);
+                            }
+                        }
+                        i = semi + 1;
                         continue;
                     }
                 }
@@ -240,9 +291,57 @@ impl JavaFile {
         }
     }
 
-    /// Parses the class whose `class`/`interface`/`enum`/`record` keyword starts at `kw`.
+    fn parse_classes(&mut self) {
+        let s = self.scan.clone();
+        let n = s.len();
+        let mut i = 0usize;
+        let mut decl_start = 0usize;
+        let mut paren = 0i32;
+        while i < n {
+            match s[i] {
+                '(' => {
+                    paren += 1;
+                    i += 1;
+                    continue;
+                }
+                ')' => {
+                    paren = (paren - 1).max(0);
+                    i += 1;
+                    continue;
+                }
+                ';' if paren == 0 => {
+                    i += 1;
+                    decl_start = i;
+                    continue;
+                }
+                _ => {}
+            }
+            if paren == 0
+                && (starts_word(&s, i, "class")
+                    || starts_word(&s, i, "interface")
+                    || starts_word(&s, i, "enum")
+                    || starts_word(&s, i, "record"))
+            {
+                // must follow whitespace / block boundary — excludes `Foo.class`
+                let ok_left = i == 0
+                    || s[i - 1].is_whitespace()
+                    || matches!(s[i - 1], '{' | '}' | ';' | ')' | ',');
+                if ok_left {
+                    if let Some(end) = self.parse_one_class(decl_start, i, &s) {
+                        i = end;
+                        decl_start = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Parses the class whose `class`/`interface`/`enum`/`record` keyword starts at `kw`,
+    /// with its annotations/Javadoc contained in `[header_start, kw)`.
     /// `s` is the current scan view. Returns the char offset just past the class body.
-    fn parse_one_class(&mut self, kw: usize, s: &[char]) -> Option<usize> {
+    fn parse_one_class(&mut self, header_start: usize, kw: usize, s: &[char]) -> Option<usize> {
         let code = self.code.clone();
         let n = s.len();
         let kind = {
@@ -273,7 +372,7 @@ impl JavaFile {
 
         // Class name = first identifier right after the keyword. Never scan
         // backwards: `class Foo extends Model<Foo>` would yield `Model`.
-        let name = {
+        let (name, after_name) = {
             let mut k = kw;
             while k < body_open && is_id(s[k]) {
                 k += 1; // skip the keyword itself
@@ -285,26 +384,74 @@ impl JavaFile {
             while k < body_open && is_id(s[k]) {
                 k += 1;
             }
-            s[start..k].iter().collect::<String>()
+            (s[start..k].iter().collect::<String>(), k)
         };
         if name.is_empty() {
             return Some(body_close + 1);
         }
 
-        let anns = collect_annotations(s, &code, kw);
-        let javadoc = self.javadoc_before(kw);
+        let anns = collect_annotations_range(s, &code, header_start, kw);
+        let javadoc = self.javadoc_in_span(header_start, kw);
 
+        // Parse optional `<T, U>`, optional record `(components)`, and `extends`/`implements`.
+        let mut cursor = after_name;
+        while cursor < body_open && s[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        let mut type_params = Vec::new();
+        if cursor < body_open && s[cursor] == '<' {
+            if let Some(close) = match_forward(s, cursor, '<', '>') {
+                if close < body_open {
+                    let tp_text: String = s[cursor + 1..close].iter().collect();
+                    type_params = parse_type_param_names(&tp_text);
+                    cursor = close + 1;
+                }
+            }
+        }
+        while cursor < body_open && s[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        let mut fields = Vec::new();
+        if kind == "record" && cursor < body_open && s[cursor] == '(' {
+            if let Some(close) = match_forward(s, cursor, '(', ')') {
+                if close < body_open {
+                    fields = self.parse_record_components(
+                        cursor + 1,
+                        close,
+                        s,
+                        &code,
+                        javadoc.as_ref(),
+                    );
+                    cursor = close + 1;
+                }
+            }
+        }
+        let header_tail: String = s[cursor..body_open].iter().collect();
+        let (superclass, interfaces) = parse_inheritance(kind, &header_tail);
+
+        let cls_start = self.decl_start_offset(header_start, kw, s);
         let mut cls = JavaClass {
             name,
+            package: self.package.clone(),
+            imports: self.imports.clone(),
             kind: kind.to_string(),
+            type_params,
+            superclass,
+            interfaces,
+            enum_values: Vec::new(),
             anns,
             javadoc,
-            fields: Vec::new(),
+            fields,
             methods: Vec::new(),
+            start_line: self.line_at(cls_start),
+            end_line: self.line_at(body_close),
         };
 
-        // Walk the class body.
+        // Walk the class body. For `enum`, parse leading constants up to `;` or `}` first.
         let mut j = body_open + 1;
+        if kind == "enum" {
+            j = self.parse_enum_constants(j, body_close, s, &mut cls);
+        }
         let mut stmt_start = j;
         let mut depth = 0i32;
         let mut paren = 0i32;
@@ -314,25 +461,21 @@ impl JavaFile {
                 '{' => {
                     if depth == 0 && paren == 0 {
                         let header: String = s[stmt_start..j].iter().collect();
-                        let header_t = header.trim();
-                        let is_type = ["class ", "interface ", "enum ", "record "]
-                            .iter()
-                            .any(|w| find_word_in(header_t, w.trim_end()));
+                        let header_no_anns = strip_annotations(&header);
+                        let header_t = header_no_anns.trim();
+                        let is_type = is_type_header(header_t);
                         let has_paren = header_t.contains('(');
                         // An '=' before the first '(' marks a field initializer or
-                        // lambda (`int[] a = {...}`, `Runnable r = () -> {...}`);
-                        // an '=' after it is an annotation argument
-                        // (`@RequestParam(defaultValue = "1")`) and the header is
-                        // still a method.
+                        // lambda (`int[] a = {...}`, `Runnable r = () -> {...}`).
                         let init_before_paren = match (header_t.find('='), header_t.find('(')) {
                             (Some(eq), Some(paren)) => eq < paren,
                             (Some(_), None) => true,
                             _ => false,
                         };
-                        if is_type && !has_paren {
-                            // nested type (annotations may precede)
+                        if is_type && !init_before_paren {
+                            // nested type (annotations may precede, including with parens)
                             if let Some(kw_off) = self.find_type_keyword(stmt_start, j) {
-                                if let Some(end) = self.parse_one_class(kw_off, s) {
+                                if let Some(end) = self.parse_one_class(stmt_start, kw_off, s) {
                                     j = end;
                                     stmt_start = j;
                                     continue;
@@ -340,10 +483,11 @@ impl JavaFile {
                             }
                         } else if has_paren && !init_before_paren {
                             // method
-                            if let Some(m) = self.parse_method(stmt_start, j, s, &code) {
+                            let close = match_forward(s, j, '{', '}')?;
+                            if let Some(mut m) = self.parse_method(stmt_start, j, s, &code) {
+                                m.end_line = self.line_at(close);
                                 cls.methods.push(m);
                             }
-                            let close = match_forward(s, j, '{', '}')?;
                             j = close + 1;
                             stmt_start = j;
                             continue;
@@ -364,7 +508,26 @@ impl JavaFile {
                 }
                 ';' => {
                     if depth == 0 && paren == 0 {
-                        self.parse_field(stmt_start, j, s, &code, &mut cls);
+                        if cls.kind == "interface" {
+                            let header: String = s[stmt_start..j].iter().collect();
+                            let header_no_anns = strip_annotations(&header);
+                            let header_t = header_no_anns.trim();
+                            let has_paren = header_t.contains('(');
+                            let init_before_paren = match (header_t.find('='), header_t.find('(')) {
+                                (Some(eq), Some(paren)) => eq < paren,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if has_paren && !init_before_paren {
+                                if let Some(m) = self.parse_method(stmt_start, j, s, &code) {
+                                    cls.methods.push(m);
+                                }
+                            } else {
+                                self.parse_field(stmt_start, j, s, &code, &mut cls);
+                            }
+                        } else {
+                            self.parse_field(stmt_start, j, s, &code, &mut cls);
+                        }
                         j += 1;
                         stmt_start = j;
                         continue;
@@ -380,9 +543,213 @@ impl JavaFile {
         Some(body_close + 1)
     }
 
+    /// Parses Java `record` header components `(Type a, @NotNull Type b)` into `FieldRaw`s.
+    fn parse_record_components(
+        &self,
+        start: usize,
+        end: usize,
+        s: &[char],
+        code: &[char],
+        class_javadoc: Option<&Javadoc>,
+    ) -> Vec<FieldRaw> {
+        let mut fields = Vec::new();
+        let mut seg_start = start;
+        let (mut paren, mut angle, mut brace, mut bracket) = (0i32, 0i32, 0i32, 0i32);
+        let mut i = start;
+        while i <= end {
+            let at_split = if i == end {
+                true
+            } else {
+                match s[i] {
+                    '(' => { paren += 1; false }
+                    ')' => { paren = (paren - 1).max(0); false }
+                    '<' => { angle += 1; false }
+                    '>' => { angle = (angle - 1).max(0); false }
+                    '{' => { brace += 1; false }
+                    '}' => { brace = (brace - 1).max(0); false }
+                    '[' => { bracket += 1; false }
+                    ']' => { bracket = (bracket - 1).max(0); false }
+                    ',' if paren == 0 && angle == 0 && brace == 0 && bracket == 0 => true,
+                    _ => false,
+                }
+            };
+            if at_split {
+                let raw: String = s[seg_start..i].iter().collect();
+                let stripped = strip_annotations(&raw);
+                let t = stripped
+                    .split_whitespace()
+                    .filter(|w| *w != "final")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(name) = t.rsplit(' ').next().filter(|w| !w.is_empty() && !is_keyword(w)) {
+                    let mut ty = t[..t.len().saturating_sub(name.len())].trim().to_string();
+                    if ty.ends_with("...") {
+                        ty = format!("{}[]", ty.trim_end_matches('.'));
+                    }
+                    if !ty.is_empty() {
+                        let anns = collect_annotations_range(s, code, seg_start, i);
+                        let javadoc = self.javadoc_in_span(seg_start, i).or_else(|| {
+                            class_javadoc.and_then(|jd| {
+                                jd.params
+                                    .iter()
+                                    .find(|(p, _)| p == name)
+                                    .filter(|(_, d)| !d.trim().is_empty())
+                                    .map(|(_, d)| Javadoc {
+                                        desc: d.trim().to_string(),
+                                        ..Default::default()
+                                    })
+                            })
+                        });
+                        fields.push(FieldRaw {
+                            name: name.to_string(),
+                            java_type: ty,
+                            anns,
+                            javadoc,
+                            is_static: false,
+                        });
+                    }
+                }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        fields
+    }
+
+    /// Parses leading `enum` constants up to the first top-level `;` (or `body_close`).
+    /// Returns the char offset where member declarations begin (past `;`, or `body_close`).
+    fn parse_enum_constants(
+        &self,
+        start: usize,
+        body_close: usize,
+        s: &[char],
+        cls: &mut JavaClass,
+    ) -> usize {
+        // Locate end of constant list (top-level `;` or `body_close`).
+        let mut list_end = body_close;
+        let (mut paren, mut brace) = (0i32, 0i32);
+        let mut i = start;
+        while i < body_close {
+            match s[i] {
+                '(' => paren += 1,
+                ')' => paren = (paren - 1).max(0),
+                '{' => brace += 1,
+                '}' => brace = (brace - 1).max(0),
+                ';' if paren == 0 && brace == 0 => {
+                    list_end = i;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        // Split `[start, list_end)` on top-level commas.
+        let mut seg_start = start;
+        let (mut paren, mut brace) = (0i32, 0i32);
+        let mut k = start;
+        while k <= list_end {
+            let at_split = if k == list_end {
+                true
+            } else {
+                match s[k] {
+                    '(' => { paren += 1; false }
+                    ')' => { paren = (paren - 1).max(0); false }
+                    '{' => { brace += 1; false }
+                    '}' => { brace = (brace - 1).max(0); false }
+                    ',' if paren == 0 && brace == 0 => true,
+                    _ => false,
+                }
+            };
+            if at_split {
+                // Find first identifier outside annotations in `[seg_start, k)`.
+                let mut p = seg_start;
+                while p < k {
+                    if s[p].is_whitespace() {
+                        p += 1;
+                        continue;
+                    }
+                    if s[p] == '@' {
+                        p += 1;
+                        while p < k && (is_id(s[p]) || s[p] == '.') {
+                            p += 1;
+                        }
+                        while p < k && s[p].is_whitespace() {
+                            p += 1;
+                        }
+                        if p < k && s[p] == '(' {
+                            if let Some(close) = match_forward(s, p, '(', ')') {
+                                p = close + 1;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if p < k && is_id(s[p]) {
+                    let name_start = p;
+                    while p < k && is_id(s[p]) {
+                        p += 1;
+                    }
+                    let name: String = s[name_start..p].iter().collect();
+                    if !name.is_empty() && !is_keyword(&name) {
+                        let desc = self
+                            .javadoc_in_span(seg_start, name_start)
+                            .map(|j| j.desc.lines().next().unwrap_or("").trim().to_string())
+                            .filter(|d| !d.is_empty())
+                            .or_else(|| self.inline_comment_after(p, body_close))
+                            .unwrap_or_default();
+                        cls.enum_values.push((name, desc));
+                    }
+                }
+                seg_start = k + 1;
+            }
+            k += 1;
+        }
+
+        if list_end < body_close {
+            list_end + 1
+        } else {
+            body_close
+        }
+    }
+
+    /// Reads a same-line trailing `// ...` comment after `pos` (before the next newline).
+    fn inline_comment_after(&self, pos: usize, limit: usize) -> Option<String> {
+        let mut line_end = pos;
+        while line_end < limit && self.scan[line_end] != '\n' {
+            line_end += 1;
+        }
+        for c in &self.comments {
+            if !c.javadoc && c.start >= pos && c.start <= line_end {
+                let text = c.text.trim().trim_start_matches("//").trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+        None
+    }
+
     fn find_type_keyword(&self, stmt_start: usize, brace: usize) -> Option<usize> {
         let s = &self.scan;
-        for i in stmt_start..brace {
+        let mut i = stmt_start;
+        while i < brace {
+            if s[i] == '@' {
+                i += 1;
+                while i < brace && (is_id(s[i]) || s[i] == '.') {
+                    i += 1;
+                }
+                while i < brace && s[i].is_whitespace() {
+                    i += 1;
+                }
+                if i < brace && s[i] == '(' {
+                    if let Some(close) = match_forward(s, i, '(', ')') {
+                        i = close + 1;
+                    }
+                }
+                continue;
+            }
             for w in ["class", "interface", "enum", "record"] {
                 if starts_word(s, i, w)
                     && (i == 0 || s[i - 1].is_whitespace() || matches!(s[i - 1], '{' | '}' | ';' | ')' | ','))
@@ -390,6 +757,7 @@ impl JavaFile {
                     return Some(i);
                 }
             }
+            i += 1;
         }
         None
     }
@@ -428,8 +796,10 @@ impl JavaFile {
         if ty.is_empty() {
             return;
         }
-        let anns = collect_annotations_range(s, code, stmt_start, semi);
-        let javadoc = self.javadoc_in_span(stmt_start, semi);
+        // Limit annotation/Javadoc lookup to the declaration before any top-level `=`.
+        let decl_end = find_top_level_eq(s, stmt_start, semi).unwrap_or(semi);
+        let anns = collect_annotations_range(s, code, stmt_start, decl_end);
+        let javadoc = self.javadoc_in_span(stmt_start, decl_end);
         let is_static = decl[..decl.len() - name.len()]
             .split_whitespace()
             .any(|w| w == "static");
@@ -444,7 +814,7 @@ impl JavaFile {
         while i < brace {
             if s[i] == '@' {
                 i += 1;
-                while i < brace && is_id(s[i]) {
+                while i < brace && (is_id(s[i]) || s[i] == '.') {
                     i += 1;
                 }
                 while i < brace && s[i].is_whitespace() {
@@ -492,7 +862,7 @@ impl JavaFile {
             }
             if s[i] == '@' {
                 i += 1;
-                while i < k && is_id(s[i]) {
+                while i < k && (is_id(s[i]) || s[i] == '.') {
                     i += 1;
                 }
                 while i < k && s[i].is_whitespace() {
@@ -524,37 +894,52 @@ impl JavaFile {
             return None; // constructor
         }
 
-        let anns = collect_annotations_range(s, code, header_start, brace);
-        let javadoc = self.javadoc_in_span(header_start, brace);
-        Some(MethodRaw { name, return_type: ret, params_text, anns, javadoc })
+        // Method annotations and Javadoc always precede the parameter list `(`.
+        // Scanning up to `brace` would pull parameter annotations onto the method.
+        let anns = collect_annotations_range(s, code, header_start, open_off);
+        let javadoc = self.javadoc_in_span(header_start, open_off);
+        let start_off = self.decl_start_offset(header_start, open_off, s);
+        Some(MethodRaw {
+            name,
+            return_type: ret,
+            params_text,
+            anns,
+            javadoc,
+            start_line: self.line_at(start_off),
+            end_line: self.line_at(brace),
+        })
     }
 
-    /// Last javadoc comment before `pos` such that only whitespace/annotations sit between.
-    fn javadoc_before(&self, pos: usize) -> Option<Javadoc> {
-        self.javadoc_before_range(pos)
+    fn line_at(&self, offset: usize) -> u32 {
+        self.line_of
+            .get(offset)
+            .copied()
+            .or_else(|| self.line_of.last().copied())
+            .unwrap_or(0)
     }
 
-    fn javadoc_before_range(&self, from: usize) -> Option<Javadoc> {
-        let s = &self.scan;
-        let mut best: Option<&Comment> = None;
-        for c in &self.comments {
-            if !c.javadoc || c.end > from {
-                continue;
-            }
-            let between = &s[c.end..from];
-            // `"` and `=` appear when annotations with (blanked) string args sit between
-            if between.iter().all(|ch| {
-                ch.is_whitespace() || *ch == '@' || *ch == '(' || *ch == ')' || *ch == '"' || *ch == '=' || is_id(*ch)
-            }) {
-                best = Some(c);
-            }
+    /// Earliest meaningful offset of a declaration in `[a, b)`: its Javadoc (if any)
+    /// or first non-whitespace token in `scan`.
+    fn decl_start_offset(&self, a: usize, b: usize, s: &[char]) -> usize {
+        let mut first_code = a;
+        while first_code < b && s[first_code].is_whitespace() {
+            first_code += 1;
         }
-        best.filter(|c| from - c.end < 400).map(|c| parse_javadoc(&c.text))
+        let jd_start = self
+            .comments
+            .iter()
+            .filter(|c| c.javadoc && c.start >= a && c.end <= b && paren_depth_at(s, a, c.start) == 0)
+            .last()
+            .map(|c| c.start);
+        match jd_start {
+            Some(js) if js < first_code => js,
+            _ => first_code,
+        }
     }
 
-    /// Javadoc for a member whose declaration spans [a, b): the comment sits
-    /// INSIDE the span (after stmt_start), followed by only annotations and
-    /// the member signature up to b.
+    /// Javadoc for a declaration spanning [a, b): the last `/** ... */` inside
+    /// the span at top-level paren depth (so annotations with arbitrary args
+    /// like `,`, `{...}`, `.`, `[]`, `-1` never break matching).
     fn javadoc_in_span(&self, a: usize, b: usize) -> Option<Javadoc> {
         let s = &self.scan;
         let mut best: Option<&Comment> = None;
@@ -562,16 +947,12 @@ impl JavaFile {
             if !c.javadoc || c.start < a || c.end > b {
                 continue;
             }
-            let between = &s[c.end..b];
-            if between.iter().all(|ch| {
-                ch.is_whitespace()
-                    || matches!(*ch, '@' | '(' | ')' | '"' | '=' | ',' | ':' | '<' | '>')
-                    || is_id(*ch)
-            }) {
-                best = Some(c);
+            if paren_depth_at(s, a, c.start) != 0 {
+                continue;
             }
+            best = Some(c);
         }
-        best.filter(|c| b - c.end < 600).map(|c| parse_javadoc(&c.text))
+        best.map(|c| parse_javadoc(&c.text))
     }
 }
 
@@ -587,7 +968,7 @@ pub fn is_id(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
-/// Remove annotation tokens `@Name` / `@Name(...)` (balanced) from a declaration header.
+/// Remove annotation tokens `@Name` / `@pkg.Name(...)` (balanced) from a declaration header.
 pub fn strip_annotations(t: &str) -> String {
     let c: Vec<char> = t.chars().collect();
     let mut out = String::new();
@@ -595,7 +976,7 @@ pub fn strip_annotations(t: &str) -> String {
     while i < c.len() {
         if c[i] == '@' {
             i += 1;
-            while i < c.len() && is_id(c[i]) {
+            while i < c.len() && (is_id(c[i]) || c[i] == '.') {
                 i += 1;
             }
             while i < c.len() && c[i].is_whitespace() {
@@ -623,6 +1004,60 @@ pub fn strip_annotations(t: &str) -> String {
         }
     }
     out
+}
+
+/// True when an annotation-stripped declaration header before `{` introduces a
+/// nested `class` / `interface` / `enum` / `record`.
+fn is_type_header(header_t: &str) -> bool {
+    if ["class", "interface", "enum"]
+        .iter()
+        .any(|w| find_word_in(header_t, w))
+    {
+        return true;
+    }
+    // `record` is a contextual keyword (`public void record(int x)` is a method,
+    // `public static record Foo(int x)` is a record declaration).
+    for tok in header_t.split_whitespace() {
+        if matches!(
+            tok,
+            "public" | "private" | "protected" | "static" | "final" | "strictfp"
+        ) {
+            continue;
+        }
+        return tok == "record";
+    }
+    false
+}
+
+/// First top-level `=` (outside parens/braces/brackets) in `s[a..b]`.
+fn find_top_level_eq(s: &[char], a: usize, b: usize) -> Option<usize> {
+    let (mut paren, mut brace, mut bracket) = (0i32, 0i32, 0i32);
+    for (idx, &ch) in s[a..b].iter().enumerate() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = (paren - 1).max(0),
+            '{' => brace += 1,
+            '}' => brace = (brace - 1).max(0),
+            '[' => bracket += 1,
+            ']' => bracket = (bracket - 1).max(0),
+            '=' if paren == 0 && brace == 0 && bracket == 0 => return Some(a + idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Paren nesting depth in `s[a..pos]`.
+fn paren_depth_at(s: &[char], a: usize, pos: usize) -> i32 {
+    let mut depth = 0i32;
+    for &ch in &s[a..pos.min(s.len())] {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    depth
 }
 pub fn is_id_c(c: char) -> bool {
     is_id(c)
@@ -671,22 +1106,22 @@ pub fn match_forward(s: &[char], at: usize, open: char, close: char) -> Option<u
     None
 }
 
-/// Annotations immediately preceding `pos` (scanning the whole prefix).
-pub fn collect_annotations(s: &[char], code: &[char], pos: usize) -> Vec<Ann> {
-    collect_annotations_range(s, code, 0, pos)
-}
-
-/// All `@Name(...)`/`@Name` annotations contained in [a, b).
+/// All `@Name(...)`/`@pkg.Name(...)` annotations contained in [a, b).
 pub fn collect_annotations_range(s: &[char], code: &[char], a: usize, b: usize) -> Vec<Ann> {
     let mut anns = Vec::new();
     let mut i = a;
     while i < b {
         if s[i] == '@' && i + 1 < b && is_id(s[i + 1]) {
             let mut j = i + 1;
-            while j < b && is_id(s[j]) {
+            while j < b && (is_id(s[j]) || s[j] == '.') {
                 j += 1;
             }
-            let name: String = s[i + 1..j].iter().collect();
+            let full_name: String = s[i + 1..j].iter().collect();
+            let name = full_name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&full_name)
+                .to_string();
             let mut k = j;
             while k < b && s[k].is_whitespace() {
                 k += 1;
@@ -757,7 +1192,7 @@ pub fn parse_javadoc(text: &str) -> Javadoc {
             match cur_tag.as_deref() {
                 None => {
                     if !jd.desc.is_empty() {
-                        jd.desc.push(' ');
+                        jd.desc.push('\n');
                     }
                     jd.desc.push_str(l);
                 }
@@ -883,9 +1318,248 @@ pub fn ann_string(ann: &Ann, attr: &str) -> Option<String> {
     first_string(raw)
 }
 
-/// Path value of a mapping annotation: `path =`/`value =` or the bare first string.
+/// True when `seg` has an unquoted top-level `=` (i.e. `key = value`).
+pub fn has_unquoted_eq(seg: &str) -> bool {
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    for c in seg.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '\'' => in_char = true,
+            '=' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Shorthand positional string argument: `@Ann("v")` or `@Ann({"v1", "v2"})`.
+/// Returns `None` when the annotation uses named attributes (`key = value`),
+/// so unrelated attributes like `produces = "application/json"` are never mistaken
+/// for the positional value.
+pub fn ann_positional_string(ann: &Ann) -> Option<String> {
+    let args = split_args(&ann.args);
+    let first = args.first()?;
+    if has_unquoted_eq(first) {
+        return None;
+    }
+    let raw = first.trim_start();
+    let raw = raw.strip_prefix('{').map(str::trim_start).unwrap_or(raw);
+    first_string(raw)
+}
+
+/// Boolean attribute value: `attr = true` / `attr = false`.
+pub fn ann_bool(ann: &Ann, attr: &str) -> Option<bool> {
+    match ann_attr_raw(ann, attr)?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Finds the next occurrence of `ch` in `s[from..]`.
+fn find_char(s: &[char], from: usize, ch: char) -> Option<usize> {
+    (from..s.len()).find(|&i| s[i] == ch)
+}
+
+/// Extracts generic parameter names from inside `<...>`, e.g. `"T extends Foo, U"` -> `["T", "U"]`.
+fn parse_type_param_names(tp_text: &str) -> Vec<String> {
+    split_top_level_angles(tp_text)
+        .into_iter()
+        .filter_map(|seg| {
+            let ident = seg
+                .split_whitespace()
+                .next()?
+                .trim_matches(|c: char| !is_id(c));
+            if !ident.is_empty() {
+                Some(ident.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Splits a comma-separated type list respecting `<...>` nesting.
+fn split_top_level_angles(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '<' => { depth += 1; cur.push(c); }
+            '>' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
+}
+
+/// Parses `extends ... implements ...` clauses from the class header tail (before `{`).
+fn parse_inheritance(kind: &str, tail: &str) -> (Option<String>, Vec<String>) {
+    let chars: Vec<char> = tail.chars().collect();
+    let mut sections: Vec<(&str, usize, usize)> = Vec::new();
+    let mut angle = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '<' => { angle += 1; i += 1; continue; }
+            '>' => { angle = (angle - 1).max(0); i += 1; continue; }
+            _ => {}
+        }
+        if angle == 0 && (i == 0 || !is_id(chars[i - 1])) {
+            for kw in ["extends", "implements", "permits"] {
+                if starts_word(&chars, i, kw) {
+                    sections.push((kw, i, i + kw.len()));
+                    i += kw.len();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut superclass = None;
+    let mut interfaces = Vec::new();
+    for idx in 0..sections.len() {
+        let (kw, _, val_start) = sections[idx];
+        let val_end = if idx + 1 < sections.len() {
+            sections[idx + 1].1
+        } else {
+            chars.len()
+        };
+        let val: String = chars[val_start..val_end].iter().collect();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match kw {
+            "extends" => {
+                if kind == "interface" {
+                    interfaces.extend(split_top_level_angles(val));
+                } else {
+                    superclass = Some(val.to_string());
+                }
+            }
+            "implements" => {
+                interfaces.extend(split_top_level_angles(val));
+            }
+            _ => {}
+        }
+    }
+    (superclass, interfaces)
+}
+
+/// All quoted string literals in `text`, unescaped.
+pub fn all_strings(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut res = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            let mut out = String::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < chars.len() {
+                match chars[j] {
+                    '\\' => {
+                        if j + 1 < chars.len() {
+                            out.push(chars[j + 1]);
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    '"' => {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    c => {
+                        out.push(c);
+                        j += 1;
+                    }
+                }
+            }
+            if closed {
+                res.push(out);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    res
+}
+
+/// All string values of an annotation attribute: `attr = "v"` or `attr = { "a", "b" }`.
+pub fn ann_strings(ann: &Ann, attr: &str) -> Vec<String> {
+    let Some(raw) = ann_attr_raw(ann, attr) else {
+        return Vec::new();
+    };
+    all_strings(&raw)
+}
+
+/// All string values from a positional shorthand: `@Ann("v")` or `@Ann({ "a", "b" })`.
+pub fn ann_positional_strings(ann: &Ann) -> Vec<String> {
+    let args = split_args(&ann.args);
+    let Some(first) = args.first() else {
+        return Vec::new();
+    };
+    if has_unquoted_eq(first) {
+        return Vec::new();
+    }
+    all_strings(first)
+}
+
+/// All path values of a mapping annotation: `path =` / `value =` or positional string(s).
+pub fn ann_paths(ann: &Ann) -> Vec<String> {
+    let p = ann_strings(ann, "path");
+    if !p.is_empty() {
+        return p;
+    }
+    let v = ann_strings(ann, "value");
+    if !v.is_empty() {
+        return v;
+    }
+    ann_positional_strings(ann)
+}
+
+/// Path value of a mapping annotation: `path =` / `value =` or the bare positional string.
 pub fn ann_path(ann: &Ann) -> Option<String> {
     ann_string(ann, "path")
         .or_else(|| ann_string(ann, "value"))
-        .or_else(|| first_string(&ann.args))
+        .or_else(|| ann_positional_string(ann))
 }

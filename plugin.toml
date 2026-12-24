@@ -1,7 +1,7 @@
 id = "yuyuy.spring-api-export"
 name = "Spring Api Export"
-version = "0.1.2"
-description = "Exports Spring Boot controller API docs (Markdown / OpenAPI) with Javadoc and DTO field comments, and imports selected endpoints into Apifox."
+version = "0.2.0"
+description = "Exports Spring Boot controller API docs (Markdown / OpenAPI / .http / TypeScript / cURL) with Javadoc and DTO field comments, and imports endpoints into Apifox."
 authors = ["yuyuy"]
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
@@ -12,7 +12,15 @@ wasm = "dist/plugin.wasm"
 
 # What the code may do. The user approves these when installing.
 [capabilities]
-required = ["project.read", "project.write", "storage", "secrets", "net:api.apifox.com"]
+required = [
+  "project.read",
+  "project.write",
+  "editor.read",
+  "clipboard",
+  "storage",
+  "secrets",
+  "net:api.apifox.com",
+]
 
 # Access token for the Apifox open API. It is stored in the OS keychain; the
 # plugin never sees it — requests carry `{{secret:apifox_token}}` and the host
@@ -21,6 +29,26 @@ required = ["project.read", "project.write", "storage", "secrets", "net:api.apif
 name = "apifox_token"
 label = "Apifox Access Token"
 description = "Apifox › Account Settings › Open API — create a system access token (sent as a Bearer token)."
+
+[[contributes.commands]]
+id = "export-current-apifox"
+title = "Spring Api Export: Push Current Endpoint to Apifox"
+category = "Spring Api Export"
+
+[[contributes.commands]]
+id = "export-apifox"
+title = "Spring Api Export: Export to Apifox"
+category = "Spring Api Export"
+
+[[contributes.commands]]
+id = "copy-curl"
+title = "Spring Api Export: Copy Endpoint as cURL"
+category = "Spring Api Export"
+
+[[contributes.commands]]
+id = "copy-markdown"
+title = "Spring Api Export: Copy Endpoint as Markdown"
+category = "Spring Api Export"
 
 [[contributes.commands]]
 id = "export-markdown"
@@ -33,14 +61,63 @@ title = "Spring Api Export: Export OpenAPI JSON"
 category = "Spring Api Export"
 
 [[contributes.commands]]
-id = "export-apifox"
-title = "Spring Api Export: Export to Apifox"
+id = "export-http"
+title = "Spring Api Export: Export HTTP Client (.http)"
+category = "Spring Api Export"
+
+[[contributes.commands]]
+id = "export-typescript"
+title = "Spring Api Export: Export TypeScript Types (.d.ts)"
 category = "Spring Api Export"
 
 [[contributes.commands]]
 id = "configure-apifox"
-title = "Spring Api Export: Configure Apifox (project id / token)"
+title = "Spring Api Export: Configure Apifox (project / folder / overwrite / token)"
 category = "Spring Api Export"
+
+# Right-click inside a Java controller editor: push the endpoint under the cursor,
+# copy cURL / Markdown, or export the current controller.
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-current-apifox"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-curl"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-markdown"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-apifox"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-http"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-typescript"
+submenu = "Spring Api Export"
+when = "editorLang == java"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "configure-apifox"
+submenu = "Spring Api Export"
+when = "editorLang == java"
 
 # Right-click a controller file or folder in the Project view: every entry is
 # grouped under one "Spring Api Export" submenu (API 1.3+).
@@ -57,6 +134,26 @@ submenu = "Spring Api Export"
 [[contributes.menus]]
 menu = "projectView.context"
 command = "export-openapi"
+submenu = "Spring Api Export"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "export-http"
+submenu = "Spring Api Export"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "export-typescript"
+submenu = "Spring Api Export"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "copy-curl"
+submenu = "Spring Api Export"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "copy-markdown"
 submenu = "Spring Api Export"
 
 [[contributes.menus]]

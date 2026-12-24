@@ -6,9 +6,36 @@
 use openidea_plugin::{host, Error, HttpRequest};
 use serde_json::{json, Value};
 
-/// Which behaviour to use when Apifox already has an endpoint at the same path.
-/// AUTO_MERGE keeps manual edits made in Apifox; see the plugin manifest note.
+/// Default behaviour when Apifox already has an endpoint at the same path.
+/// AUTO_MERGE keeps manual edits made in Apifox.
 pub const OVERWRITE_BEHAVIOUR: &str = "AUTO_MERGE";
+
+/// Options passed to Apifox's `/v1/projects/{projectId}/import-openapi` endpoint.
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// One of `AUTO_MERGE`, `OVERWRITE_EXISTING`, `KEEP_EXISTING`, `CREATE_NEW`.
+    pub overwrite_behavior: String,
+    /// Optional Apifox target folder id (`targetEndpointFolderId`).
+    pub target_folder_id: Option<u64>,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            overwrite_behavior: OVERWRITE_BEHAVIOUR.to_string(),
+            target_folder_id: None,
+        }
+    }
+}
+
+pub fn overwrite_label(code: &str) -> &'static str {
+    match code {
+        "OVERWRITE_EXISTING" => "覆盖已有接口",
+        "KEEP_EXISTING" => "跳过已有接口",
+        "CREATE_NEW" => "始终新建副本",
+        _ => "智能合并（保留手动修改）",
+    }
+}
 
 pub struct ImportOutcome {
     pub created: u64,
@@ -30,18 +57,26 @@ impl ImportOutcome {
 }
 
 /// `POST /v1/projects/{projectId}/import-openapi` with a raw OpenAPI JSON string.
-pub fn import(project_id: &str, openapi_json: &str) -> Result<ImportOutcome, Error> {
+pub fn import(
+    project_id: &str,
+    openapi_json: &str,
+    opts: &ImportOptions,
+) -> Result<ImportOutcome, Error> {
     let url = format!(
         "https://api.apifox.com/v1/projects/{}/import-openapi?locale=zh-CN",
         project_id
     );
+    let mut options = serde_json::Map::new();
+    options.insert("endpointOverwriteBehavior".into(), json!(opts.overwrite_behavior));
+    options.insert("schemaOverwriteBehavior".into(), json!(opts.overwrite_behavior));
+    options.insert("prependBasePath".into(), json!(false));
+    if let Some(folder_id) = opts.target_folder_id {
+        options.insert("targetEndpointFolderId".into(), json!(folder_id));
+        options.insert("updateFolderOfChangedEndpoint".into(), json!(true));
+    }
     let body = json!({
         "input": openapi_json,
-        "options": {
-            "endpointOverwriteBehavior": OVERWRITE_BEHAVIOUR,
-            "schemaOverwriteBehavior": OVERWRITE_BEHAVIOUR,
-            "prependBasePath": false
-        }
+        "options": Value::Object(options)
     })
     .to_string();
 
